@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Teaching Schedule</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f5f7fa;
+            margin: 0;
+            padding: 20px;
+            color: #333;
+        }
+
+        .container {
+            max-width: 1000px;
+            margin: 30px auto;
+            background-color: white;
+            padding: 30px;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+
+        h1, h2 {
+            color: #2c3e50;
+            margin-top: 0;
+        }
+
+        .btn {
+            padding: 10px 16px;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-weight: 600;
+            text-decoration: none;
+            display: inline-block;
+        }
+
+        .btn-primary { background-color: #3498db; color: white; }
+        .btn-secondary { background-color: #95a5a6; color: white; }
+        .btn:hover { opacity: 0.9; }
+
+        .status-message {
+            padding: 10px;
+            margin: 10px 0;
+            border-radius: 4px;
+        }
+
+        .status-success { background-color: #d4edda; color: #155724; border: 1px solid #c3e6cb; }
+        .status-error { background-color: #f8d7da; color: #721c24; border: 1px solid #f5c6cb; }
+
+        .help-text {
+            font-size: 0.9em;
+            color: #666;
+            margin: 8px 0 15px;
+        }
+
+        .upload-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            align-items: center;
+            margin-bottom: 25px;
+        }
+
+        .summary {
+            margin: 10px 0 15px;
+            color: #555;
+        }
+
+        .table-wrapper { overflow-x: auto; }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+
+        th, td {
+            padding: 10px;
+            border-bottom: 1px solid #e0e0e0;
+            text-align: left;
+        }
+
+        th {
+            background-color: #2c3e50;
+            color: white;
+        }
+
+        .badge {
+            display: inline-block;
+            padding: 3px 9px;
+            border-radius: 12px;
+            font-size: 0.85em;
+            font-weight: 600;
+        }
+
+        .badge-done { background-color: #d4edda; color: #155724; }
+        .badge-pending { background-color: #fff3cd; color: #856404; }
+        .badge-missing { background-color: #f8d7da; color: #721c24; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Teaching Schedule</h1>
+
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% if messages %}
+            {% for category, message in messages %}
+              <div class="status-message status-{{ category }}">{{ message }}</div>
+            {% endfor %}
+          {% endif %}
+        {% endwith %}
+
+        <h2>Upload Schedule</h2>
+        <div class="help-text">
+            Excel or CSV with columns <strong>Email</strong>, <strong>Course Code</strong> and <strong>Course Name</strong>,
+            one row per instructor and course. Several lectures of the same course need only one row.
+            Uploading a new schedule <strong>replaces</strong> the current one. Submitted grade files are kept.
+            <a href="{{ url_for('teaching_schedule_template') }}">Download template</a>
+        </div>
+        <form method="POST" action="{{ url_for('teaching_schedule') }}" enctype="multipart/form-data" class="upload-row">
+            <input type="file" name="file" accept=".xlsx,.xls,.csv" required>
+            <button type="submit" class="btn btn-primary">Upload Schedule</button>
+            <a href="{{ url_for('admin_dashboard') }}" class="btn btn-secondary">Back to Dashboard</a>
+        </form>
+
+        <h2>Current Assignments</h2>
+        {% if assignments %}
+        {% set submitted_count = assignments|selectattr('submitted')|list|length %}
+        <div class="summary">
+            {{ assignments|length }} course assignment(s) ·
+            {{ submitted_count }} submitted ·
+            {{ assignments|length - submitted_count }} not submitted
+        </div>
+        <div class="table-wrapper">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Instructor</th>
+                        <th>Course Code</th>
+                        <th>Course Name</th>
+                        <th>Grades</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for a in assignments %}
+                    <tr>
+                        <td>
+                            {{ a.name }}<br><small>{{ a.email }}</small>
+                            {% if not a.has_account %}<br><span class="badge badge-missing">No account</span>{% endif %}
+                        </td>
+                        <td>{{ a.code }}</td>
+                        <td>{{ a.course_name }}</td>
+                        <td>
+                            {% if a.submitted %}<span class="badge badge-done">Submitted</span>
+                            {% else %}<span class="badge badge-pending">Not submitted</span>{% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p>No schedule uploaded yet.</p>
+        {% endif %}
+    </div>
+</body>
+</html>

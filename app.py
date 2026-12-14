@@ -220,6 +220,15 @@ def init_db():
                   uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                   UNIQUE (kind, filename))"""
         )
+    id_type = "SERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    conn.execute(
+        f"""CREATE TABLE IF NOT EXISTS course_assignments (
+        id {id_type},
+        instructor_email TEXT NOT NULL,
+        course_code TEXT NOT NULL,
+        course_name TEXT NOT NULL,
+        UNIQUE (instructor_email, course_code))"""
+    )
     conn.execute("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)")
 
     # One-time import of files that used to live only in the uploads/ and master_files/ folders.
@@ -272,8 +281,8 @@ def get_professor_and_course_from_filename(filename_with_ext):
 
     start_prof_idx = -1
     for i in range(len(parts) - 1, -1, -1):
-        part_lower = parts[i].lower()
-        if part_lower.startswith("dr") or part_lower.startswith("prof"):
+        title_match = re.match(r"(?i)^(dr|prof)", parts[i])
+        if title_match and not parts[i][title_match.end():title_match.end() + 1].islower():
             start_prof_idx = i
             break
 
@@ -335,7 +344,7 @@ def get_professor_and_course_from_filename(filename_with_ext):
     if not course_name_str.strip() and course_code != "N/A":
         course_name_str = course_code
 
-    final_course_display_name = course_name_str.replace("_", " ").strip()
+    final_course_display_name = course_name_str.replace("_", " ").replace("-", " ").strip()
     if not final_course_display_name:
         final_course_display_name = base_name_no_ext
 
@@ -477,6 +486,9 @@ def merge_with_master(instructor_df, instructor_id_col):
     
     # Normalize ID column in instructor data
     instructor_df[instructor_id_col] = instructor_df[instructor_id_col].map(_normalize_id)
+    # Drop master columns already present (e.g. a re-uploaded merged file) so they are refreshed, not duplicated
+    overlap = [c for c in master_df.columns if c in instructor_df.columns and c != instructor_id_col]
+    instructor_df = instructor_df.drop(columns=overlap)
     
     # Merge on ID
     merged_df = instructor_df.merge(
@@ -730,7 +742,7 @@ def create_instructors_bulk():
         flash('The file must have an "Email" column.', 'error')
         return redirect(url_for('create_instructor'))
 
-    created, skipped = [], []
+    created, renamed, skipped = [], [], []
     conn = get_db()
     try:
         for row_number, record in enumerate(df.to_dict(orient='records'), start=2):
@@ -740,11 +752,16 @@ def create_instructors_bulk():
             if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
                 skipped.append(f'row {row_number} ({email}): invalid email')
                 continue
-            existing = conn.execute('SELECT id FROM users WHERE LOWER(username) = LOWER(?)', (email,)).fetchone()
-            if existing:
-                skipped.append(f'{email}: already exists')
-                continue
             full_name = '' if name_col is None or _is_blank(record.get(name_col)) else str(record[name_col]).strip()
+            existing = conn.execute('SELECT id, full_name FROM users WHERE LOWER(username) = LOWER(?)', (email,)).fetchone()
+            if existing:
+                # Keep the existing password; only refresh the display name if the file has a new one
+                if full_name and full_name != (existing['full_name'] or ''):
+                    conn.execute('UPDATE users SET full_name = ? WHERE id = ?', (full_name, existing['id']))
+                    renamed.append(email)
+                else:
+                    skipped.append(f'{email}: already exists')
+                continue
             password = BULK_DEFAULT_PASSWORD
             if password_col is not None and not _is_blank(record.get(password_col)):
                 password = str(record[password_col]).strip()
@@ -761,6 +778,8 @@ def create_instructors_bulk():
         conn.close()
 
     flash(f'Created {len(created)} instructor account(s). Instructors must change their password on first login.', 'success')
+    if renamed:
+        flash(f'Updated the name of {len(renamed)} existing account(s) (passwords unchanged).', 'success')
     if skipped:
         flash(f'Skipped {len(skipped)}: ' + '; '.join(skipped), 'error')
     return redirect(url_for('create_instructor'))
@@ -900,36 +919,196 @@ def upload_file_route():
     
     return redirect(url_for('admin_dashboard'))
 
+# --- Teaching schedule (which instructor teaches which course) ---
+def instructor_name_from_email(email):
+    """'tamer.mohamed@cud.ac.ae' -> 'Tamer Mohamed' (no Dr./Prof. title)."""
+    local = (email or '').split('@')[0]
+    words = [w for w in re.split(r'[._\-]+', local) if w]
+    return ' '.join(w[:1].upper() + w[1:] for w in words)
+
+def course_file_name(course_code, course_name, instructor_email):
+    """Builds CourseCode_Course-Name_First.Last.xlsx, which the filename parser reads back as course + instructor."""
+    code = re.sub(r'[^A-Za-z0-9]', '', course_code).upper()
+    name = '-'.join(re.findall(r'[A-Za-z0-9]+', course_name)) or code
+    instructor = '.'.join(instructor_name_from_email(instructor_email).split()) or 'Instructor'
+    return f"{code}_{name}_{instructor}.xlsx"
+
+def get_instructor_courses(email):
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            'SELECT course_code, course_name FROM course_assignments WHERE LOWER(instructor_email) = LOWER(?) ORDER BY course_code',
+            (email,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [{'code': r['course_code'], 'name': r['course_name'],
+             'filename': course_file_name(r['course_code'], r['course_name'], email)} for r in rows]
+
+def get_instructor_course(email, course_code):
+    return next((c for c in get_instructor_courses(email) if c['code'] == course_code), None)
+
+@app.route('/admin/teaching-schedule', methods=['GET', 'POST'])
+@admin_required
+def teaching_schedule():
+    """Upload the semester's teaching schedule (Email, Course Code, Course Name). Replaces the previous one."""
+    if request.method == 'POST':
+        file = request.files.get('file')
+        if not file or file.filename == '':
+            flash('No file selected', 'error')
+            return redirect(url_for('teaching_schedule'))
+        try:
+            df = read_table_bytes(secure_filename(file.filename), file.read())
+        except Exception as e:
+            flash(f'Could not read file: {e}', 'error')
+            return redirect(url_for('teaching_schedule'))
+        if df is None:
+            flash('Unsupported file type. Please upload an .xlsx, .xls or .csv file.', 'error')
+            return redirect(url_for('teaching_schedule'))
+
+        columns = {str(col).strip().lower(): col for col in df.columns}
+        email_col = next((columns[c] for c in columns if 'email' in c), None)
+        code_col = next((columns[c] for c in columns if 'code' in c), None)
+        name_col = next((columns[c] for c in columns if ('name' in c or 'title' in c) and 'instructor' not in c and 'code' not in c), None)
+        if not (email_col and code_col and name_col):
+            flash('The file must have "Email", "Course Code" and "Course Name" columns.', 'error')
+            return redirect(url_for('teaching_schedule'))
+
+        assignments, skipped = {}, []
+        for row_number, record in enumerate(df.to_dict(orient='records'), start=2):
+            values = [record.get(email_col), record.get(code_col), record.get(name_col)]
+            if all(_is_blank(v) for v in values):
+                continue
+            if any(_is_blank(v) for v in values):
+                skipped.append(f'row {row_number}: missing email, course code or course name')
+                continue
+            email = str(values[0]).strip()
+            code = re.sub(r'\s+', '', str(values[1])).upper()
+            assignments[(email.lower(), code)] = (email, code, str(values[2]).strip())
+
+        conn = get_db()
+        try:
+            conn.execute('DELETE FROM course_assignments')
+            for email, code, name in assignments.values():
+                conn.execute('INSERT INTO course_assignments (instructor_email, course_code, course_name) VALUES (?, ?, ?)',
+                             (email, code, name))
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            flash(f'Error saving schedule, nothing was changed: {e}', 'error')
+            return redirect(url_for('teaching_schedule'))
+        finally:
+            conn.close()
+
+        flash(f'Teaching schedule saved: {len(assignments)} course assignment(s).', 'success')
+        if skipped:
+            flash(f'Skipped {len(skipped)}: ' + '; '.join(skipped), 'error')
+        return redirect(url_for('teaching_schedule'))
+
+    conn = get_db()
+    try:
+        rows = conn.execute('SELECT instructor_email, course_code, course_name FROM course_assignments ORDER BY instructor_email, course_code').fetchall()
+        accounts = {r['username'].lower(): r['full_name'] for r in conn.execute("SELECT username, full_name FROM users WHERE role = 'instructor'").fetchall()}
+        submitted = {r['filename'] for r in conn.execute('SELECT filename FROM submissions').fetchall()}
+    finally:
+        conn.close()
+    assignments = [{
+        'email': r['instructor_email'],
+        'name': accounts.get(r['instructor_email'].lower()) or instructor_name_from_email(r['instructor_email']),
+        'has_account': r['instructor_email'].lower() in accounts,
+        'code': r['course_code'],
+        'course_name': r['course_name'],
+        'submitted': course_file_name(r['course_code'], r['course_name'], r['instructor_email']) in submitted,
+    } for r in rows]
+    return render_template('teaching_schedule.html', assignments=assignments)
+
+@app.route('/admin/teaching-schedule-template')
+@admin_required
+def teaching_schedule_template():
+    output = BytesIO()
+    pd.DataFrame({'Email': ['example.name@cud.ac.ae'], 'Course Code': ['BCS101'],
+                  'Course Name': ['Elements Of Computing']}).to_excel(output, index=False)
+    output.seek(0)
+    return send_file(output, mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                     as_attachment=True, download_name='Teaching_Schedule_Template.xlsx')
+
 # --- Instructor Routes ---
+GRADE_KEYWORDS = ['numerical grade', 'final mark', 'final grade', 'overall grade', 'total mark', 'total', 'grade']
+
+def _find_id_column(df):
+    for col in df.columns:
+        if any(keyword in str(col).lower() for keyword in ['id', 'student id', 'student_id', 'student number']):
+            return col
+    return df.columns[0] if len(df.columns) > 0 else None
+
+def _find_grade_column(df):
+    for col in df.columns:
+        if any(keyword in str(col).lower() for keyword in GRADE_KEYWORDS):
+            return col
+    return None
+
+def _record_submission(conn, filename, course_name):
+    """One submission row per instructor + course file; re-uploads and edits just refresh the time."""
+    existing = conn.execute('SELECT id FROM submissions WHERE instructor_id = ? AND filename = ?',
+                            (session['user_id'], filename)).fetchone()
+    if existing:
+        conn.execute('UPDATE submissions SET submitted_at = CURRENT_TIMESTAMP, course_name = ? WHERE id = ?',
+                     (course_name, existing['id']))
+    else:
+        conn.execute('INSERT INTO submissions (instructor_id, filename, course_name) VALUES (?, ?, ?)',
+                     (session['user_id'], filename, course_name))
+
+def _instructor_submissions():
+    conn = get_db()
+    try:
+        rows = conn.execute('SELECT filename, submitted_at FROM submissions WHERE instructor_id = ?',
+                            (session['user_id'],)).fetchall()
+    finally:
+        conn.close()
+    return {r['filename']: r['submitted_at'] for r in rows}
+
+def _display_value(value):
+    if _is_blank(value):
+        return ''
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
 @app.route('/instructor')
 @instructor_required
 def instructor_dashboard():
-    return render_template('instructor_dashboard.html')
+    courses = get_instructor_courses(session['username'])
+    submissions = _instructor_submissions()
+    stored = set(get_uploaded_files())
+    for course in courses:
+        course['submitted_at'] = submissions.get(course['filename']) if course['filename'] in stored else None
+    return render_template('instructor_dashboard.html', courses=courses)
 
-@app.route('/instructor/download-template')
+@app.route('/instructor/download-template/<course_code>')
 @instructor_required
-def download_template():
-    # Create a template Excel file with example row
-    template_data = {
-        'ID': ['12345'],
-        'Name': ['Example Student'],
-        'Course': ['Example Course'],
-        'Grade': [85]
-    }
-    df = pd.DataFrame(template_data)
-    
-    # Create Excel file in memory
-    output = BytesIO()
-    try:
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            df.to_excel(writer, index=False, sheet_name='Grades')
-        output.seek(0)
-        
-        return send_file(output, mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                        as_attachment=True, download_name='Grade_Template.xlsx')
-    except Exception as e:
-        flash(f'Error creating template: {str(e)}', 'danger')
+def download_template(course_code):
+    course = get_instructor_course(session['username'], course_code)
+    if course is None:
+        flash('This course is not assigned to you.', 'error')
         return redirect(url_for('instructor_dashboard'))
+
+    grades = pd.DataFrame(columns=['ID', 'Name', 'Course', 'Grade'])
+    info = pd.DataFrame({
+        'Field': ['Course Code', 'Course Name', 'Instructor', 'Note'],
+        'Value': [course['code'], course['name'], instructor_name_from_email(session['username']),
+                  'If you teach several lectures/sections of this course, put ALL students in this one file.'],
+    })
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        grades.to_excel(writer, index=False, sheet_name='Grades')
+        info.to_excel(writer, index=False, sheet_name='Course Info')
+        writer.sheets['Grades'].column_dimensions['B'].width = 35
+        writer.sheets['Grades'].column_dimensions['C'].width = 35
+        writer.sheets['Course Info'].column_dimensions['A'].width = 15
+        writer.sheets['Course Info'].column_dimensions['B'].width = 80
+    output.seek(0)
+    return send_file(output, mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                     as_attachment=True, download_name=course['filename'])
 
 def validate_filename_format(filename):
     """
@@ -960,74 +1139,115 @@ def validate_filename_format(filename):
 @app.route('/instructor/upload', methods=['GET', 'POST'])
 @instructor_required
 def instructor_upload():
+    if request.method == 'GET':
+        return redirect(url_for('instructor_dashboard'))
+
+    course = get_instructor_course(session['username'], request.form.get('course_code', ''))
+    if course is None:
+        flash('Please choose one of your courses before uploading.', 'error')
+        return redirect(url_for('instructor_dashboard'))
+
+    file = request.files.get('file')
+    if not file or file.filename == '':
+        flash('No file selected', 'error')
+        return redirect(url_for('instructor_dashboard'))
+
+    filename = course['filename']
+    try:
+        df = read_table_bytes(secure_filename(file.filename), file.read())
+        if df is None:
+            flash('Unsupported file type. Please upload an .xlsx, .xls or .csv file.', 'error')
+            return redirect(url_for('instructor_dashboard'))
+
+        id_col = _find_id_column(df)
+        if id_col is None:
+            flash('Could not identify ID column in file', 'error')
+            return redirect(url_for('instructor_dashboard'))
+        df = df[~df[id_col].map(_is_blank)]
+        if df.empty:
+            flash('The file has no student rows. Please fill in at least one student ID.', 'error')
+            return redirect(url_for('instructor_dashboard'))
+        if _find_grade_column(df) is None:
+            flash('Could not find a "Grade" column in the file.', 'error')
+            return redirect(url_for('instructor_dashboard'))
+
+        # Every row belongs to the chosen course
+        course_col = next((c for c in df.columns if str(c).strip().lower() == 'course'), 'Course')
+        df[course_col] = course['name']
+
+        merged_df, _ = merge_with_master(df, id_col)
+        output = BytesIO()
+        merged_df.to_excel(output, index=False)
+        save_stored_file(COURSE_FILES, filename, output.getvalue())
+
+        conn = get_db()
+        try:
+            _record_submission(conn, filename, course['name'])
+            conn.commit()
+        finally:
+            conn.close()
+
+        flash(f'{course["code"]} - {course["name"]}: {len(merged_df)} student(s) uploaded successfully.', 'success')
+        return redirect(url_for('instructor_course', course_code=course['code']))
+    except Exception as e:
+        flash(f'Error processing file: {str(e)}', 'error')
+        app.logger.error(f"Error processing upload for {filename}: {e}", exc_info=True)
+        return redirect(url_for('instructor_dashboard'))
+
+@app.route('/instructor/course/<course_code>', methods=['GET', 'POST'])
+@instructor_required
+def instructor_course(course_code):
+    """Shows the instructor's submission for one course as a table, with editable grades."""
+    course = get_instructor_course(session['username'], course_code)
+    if course is None:
+        flash('This course is not assigned to you.', 'error')
+        return redirect(url_for('instructor_dashboard'))
+
+    data = read_stored_file(COURSE_FILES, course['filename'])
+    if data is None:
+        flash('You have not uploaded a file for this course yet.', 'error')
+        return redirect(url_for('instructor_dashboard'))
+    df = read_table_bytes(course['filename'], data)
+    grade_col = _find_grade_column(df)
+
     if request.method == 'POST':
-        if 'file' not in request.files:
-            flash('No file part', 'danger')
-            return redirect(request.url)
-        
-        file = request.files['file']
-        if file.filename == '':
-            flash('No selected file', 'danger')
-            return redirect(request.url)
-        
-        if file:
-            filename = secure_filename(file.filename)
-            
-            # Validate filename format
-            is_valid, error_msg = validate_filename_format(filename)
-            if not is_valid:
-                flash(f'Invalid filename format: {error_msg}. Please use format: CourseCode_CourseName_InstructorName (e.g., BCS201_LogicForComputerScience_DrHamza.xlsx)', 'danger')
-                return redirect(request.url)
-            
+        if grade_col is None:
+            flash('This file has no Grade column to edit. Please upload a new file instead.', 'error')
+            return redirect(url_for('instructor_course', course_code=course_code))
+        new_grades, errors = [], []
+        for i in range(len(df)):
+            raw = (request.form.get(f'grade_{i}') or '').strip()
+            if raw == '':
+                new_grades.append(None)
+                continue
             try:
-                # Read the instructor file
-                df = read_table_bytes(filename, file.read())
-                if df is None:
-                    flash('Unsupported file type', 'danger')
-                    return redirect(request.url)
-                
-                # Find ID column
-                id_col = None
-                for col in df.columns:
-                    col_lower = str(col).lower()
-                    if any(keyword in col_lower for keyword in ['id', 'student id', 'student_id', 'student number']):
-                        id_col = col
-                        break
-                
-                if not id_col and len(df.columns) > 0:
-                    id_col = df.columns[0]
-                
-                if not id_col:
-                    flash('Could not identify ID column in file', 'danger')
-                    return redirect(request.url)
-                
-                # Merge with master file
-                merged_df, master_cols = merge_with_master(df, id_col)
-                
-                # Save merged file
-                output = BytesIO()
-                if filename.lower().endswith('.csv'):
-                    merged_df.to_csv(output, index=False)
-                else:
-                    merged_df.to_excel(output, index=False)
-                save_stored_file(COURSE_FILES, filename, output.getvalue())
-                
-                # Record submission
-                professor, course_display, _ = get_professor_and_course_from_filename(filename)
-                conn = get_db()
-                conn.execute('INSERT INTO submissions (instructor_id, filename, course_name) VALUES (?, ?, ?)',
-                           (session['user_id'], filename, course_display))
-                conn.commit()
-                conn.close()
-                
-                flash(f'File "{filename}" uploaded and merged successfully!', 'success')
-                return redirect(url_for('instructor_dashboard'))
-                
-            except Exception as e:
-                flash(f'Error processing file: {str(e)}', 'danger')
-                app.logger.error(f"Error processing {filename}: {e}", exc_info=True)
-    
-    return render_template('instructor_upload.html')
+                value = float(raw)
+                new_grades.append(int(value) if value.is_integer() else value)
+            except ValueError:
+                errors.append(f'row {i + 1}: "{raw}" is not a number')
+                new_grades.append(raw)
+        if errors:
+            flash('Not saved. Grades must be numbers (-1 = Incomplete, -2 = FNA): ' + '; '.join(errors), 'error')
+            return redirect(url_for('instructor_course', course_code=course_code))
+
+        df[grade_col] = pd.Series(new_grades, index=df.index, dtype='object')
+        output = BytesIO()
+        df.to_excel(output, index=False)
+        save_stored_file(COURSE_FILES, course['filename'], output.getvalue())
+        conn = get_db()
+        try:
+            _record_submission(conn, course['filename'], course['name'])
+            conn.commit()
+        finally:
+            conn.close()
+        flash('Grades updated successfully.', 'success')
+        return redirect(url_for('instructor_course', course_code=course_code))
+
+    columns = [str(c) for c in df.columns]
+    rows = [[_display_value(v) for v in record] for record in df.itertuples(index=False)]
+    grade_index = list(df.columns).index(grade_col) if grade_col is not None else None
+    return render_template('instructor_course.html', course=course, columns=columns, rows=rows,
+                           grade_index=grade_index, submitted_at=_instructor_submissions().get(course['filename']))
 
 # --- Shared Routes (for both admin and instructor) ---
 @app.route('/view-file', methods=['GET'])
