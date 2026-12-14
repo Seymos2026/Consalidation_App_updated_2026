@@ -714,7 +714,7 @@ def admin_dashboard():
 def create_instructor():
     if request.method == 'POST':
         username = request.form.get('username')
-        password = request.form.get('password', 'instructor@2025')  # Default password
+        password = request.form.get('password') or BULK_DEFAULT_PASSWORD  # Default password: Temp@123
         full_name = request.form.get('full_name', '')
         
         if not username:
