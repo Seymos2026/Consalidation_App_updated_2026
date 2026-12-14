@@ -161,6 +161,23 @@ def _import_folder_files(conn):
             print(f"Imported {kind} file into database: {os.path.basename(path)}")
 
 
+SEED_SCHEDULE_FILE = os.path.join("seed_data", "Teaching_Schedule_Fall_2026.xlsx")
+
+
+def _seed_teaching_schedule(conn):
+    if not os.path.isfile(SEED_SCHEDULE_FILE):
+        return
+    if conn.execute("SELECT COUNT(*) AS cnt FROM course_assignments").fetchone()["cnt"] > 0:
+        return
+    df = pd.read_excel(SEED_SCHEDULE_FILE)
+    for record in df.to_dict(orient="records"):
+        conn.execute(
+            "INSERT INTO course_assignments (instructor_email, course_code, course_name) VALUES (?, ?, ?)",
+            (str(record["Email"]).strip(), str(record["Course Code"]).strip().upper(), str(record["Course Name"]).strip()),
+        )
+    print(f"Loaded teaching schedule: {len(df)} course assignments")
+
+
 def init_db():
     conn = get_db()
     if USE_POSTGRES:
@@ -239,6 +256,15 @@ def init_db():
         conn.execute(
             "INSERT INTO app_meta (key, value) VALUES (?, ?)",
             ("folder_files_imported", datetime.now().isoformat()),
+        )
+
+    # One-time load of the bundled teaching schedule; later changes are made from the Teaching Schedule page
+    seeded = conn.execute("SELECT value FROM app_meta WHERE key = ?", ("teaching_schedule_seeded",)).fetchone()
+    if seeded is None:
+        _seed_teaching_schedule(conn)
+        conn.execute(
+            "INSERT INTO app_meta (key, value) VALUES (?, ?)",
+            ("teaching_schedule_seeded", datetime.now().isoformat()),
         )
 
     row = conn.execute(
