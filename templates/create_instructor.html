@@ -140,6 +140,25 @@
                 <a href="{{ url_for('admin_dashboard') }}" class="btn btn-secondary">Cancel</a>
             </div>
         </form>
+
+        <hr style="margin: 30px 0; border: none; border-top: 1px solid #eee;">
+
+        <h2 style="color: #2c3e50; margin-top: 0;">Create Many Accounts at Once</h2>
+        <form method="POST" action="{{ url_for('create_instructors_bulk') }}" enctype="multipart/form-data">
+            <div class="form-group">
+                <label for="bulk_file">Instructor List (Excel or CSV)</label>
+                <input type="file" id="bulk_file" name="file" accept=".xlsx,.xls,.csv" required>
+                <div class="help-text">
+                    Columns: <strong>Name</strong>, <strong>Email</strong> and optionally <strong>Password</strong>.
+                    Empty passwords default to <strong>Temp@123</strong>. Emails that already have an account are skipped.
+                    <a href="{{ url_for('instructor_bulk_template') }}">Download template</a>
+                </div>
+            </div>
+
+            <div class="button-group">
+                <button type="submit" class="btn btn-primary">Upload &amp; Create Accounts</button>
+            </div>
+        </form>
     </div>
 </body>
 </html>

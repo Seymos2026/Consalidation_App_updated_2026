@@ -530,7 +530,7 @@ def login():
         password = request.form['password']
         
         conn = get_db()
-        user = conn.execute('SELECT * FROM users WHERE username = ?', (username,)).fetchone()
+        user = conn.execute('SELECT * FROM users WHERE LOWER(username) = LOWER(?)', (username.strip(),)).fetchone()
         conn.close()
         
         if user and check_password_hash(user['password_hash'], password):
@@ -685,7 +685,7 @@ def create_instructor():
         
         conn = get_db()
         # Check if username exists
-        existing = conn.execute('SELECT * FROM users WHERE username = ?', (username,)).fetchone()
+        existing = conn.execute('SELECT * FROM users WHERE LOWER(username) = LOWER(?)', (username,)).fetchone()
         if existing:
             conn.close()
             flash('Username already exists', 'danger')
@@ -699,8 +699,81 @@ def create_instructor():
         
         flash(f'Instructor account created successfully! Default password: {password}', 'success')
         return redirect(url_for('admin_dashboard'))
-    
+
     return render_template('create_instructor.html')
+
+BULK_DEFAULT_PASSWORD = 'Temp@123'
+
+@app.route('/admin/create-instructors-bulk', methods=['POST'])
+@admin_required
+def create_instructors_bulk():
+    """Create many instructor accounts from an Excel/CSV file with Name, Email and (optional) Password columns."""
+    file = request.files.get('file')
+    if not file or file.filename == '':
+        flash('No file selected', 'error')
+        return redirect(url_for('create_instructor'))
+
+    try:
+        df = read_table_bytes(secure_filename(file.filename), file.read())
+    except Exception as e:
+        flash(f'Could not read file: {e}', 'error')
+        return redirect(url_for('create_instructor'))
+    if df is None:
+        flash('Unsupported file type. Please upload an .xlsx, .xls or .csv file.', 'error')
+        return redirect(url_for('create_instructor'))
+
+    columns = {str(col).strip().lower(): col for col in df.columns}
+    email_col = next((columns[c] for c in columns if 'email' in c or 'username' in c), None)
+    name_col = next((columns[c] for c in columns if 'name' in c and 'user' not in c), None)
+    password_col = next((columns[c] for c in columns if 'password' in c), None)
+    if email_col is None:
+        flash('The file must have an "Email" column.', 'error')
+        return redirect(url_for('create_instructor'))
+
+    created, skipped = [], []
+    conn = get_db()
+    try:
+        for row_number, record in enumerate(df.to_dict(orient='records'), start=2):
+            email = '' if _is_blank(record.get(email_col)) else str(record[email_col]).strip()
+            if not email:
+                continue
+            if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
+                skipped.append(f'row {row_number} ({email}): invalid email')
+                continue
+            existing = conn.execute('SELECT id FROM users WHERE LOWER(username) = LOWER(?)', (email,)).fetchone()
+            if existing:
+                skipped.append(f'{email}: already exists')
+                continue
+            full_name = '' if name_col is None or _is_blank(record.get(name_col)) else str(record[name_col]).strip()
+            password = BULK_DEFAULT_PASSWORD
+            if password_col is not None and not _is_blank(record.get(password_col)):
+                password = str(record[password_col]).strip()
+            conn.execute('INSERT INTO users (username, password_hash, role, full_name) VALUES (?, ?, ?, ?)',
+                         (email, generate_password_hash(password, method='pbkdf2:sha256'), 'instructor', full_name))
+            created.append(email)
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        flash(f'Error creating accounts, no accounts were created: {e}', 'error')
+        app.logger.error(f"Bulk instructor creation failed: {e}", exc_info=True)
+        return redirect(url_for('create_instructor'))
+    finally:
+        conn.close()
+
+    flash(f'Created {len(created)} instructor account(s). Instructors must change their password on first login.', 'success')
+    if skipped:
+        flash(f'Skipped {len(skipped)}: ' + '; '.join(skipped), 'error')
+    return redirect(url_for('create_instructor'))
+
+@app.route('/admin/instructor-bulk-template')
+@admin_required
+def instructor_bulk_template():
+    output = BytesIO()
+    pd.DataFrame({'Name': ['Dr. Example Name'], 'Email': ['example.name@cud.ac.ae'],
+                  'Password': [BULK_DEFAULT_PASSWORD]}).to_excel(output, index=False)
+    output.seek(0)
+    return send_file(output, mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                     as_attachment=True, download_name='Instructors_Bulk_Template.xlsx')
 
 @app.route('/admin/manage-accounts', methods=['GET'])
 @admin_required
