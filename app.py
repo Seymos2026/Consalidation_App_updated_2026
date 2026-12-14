@@ -3,6 +3,8 @@ import pandas as pd
 import os
 import re
 import math
+import time
+import threading
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 import sqlite3
@@ -75,8 +77,17 @@ def get_db():
         import psycopg2
         from psycopg2.extras import RealDictCursor
 
-        raw = psycopg2.connect(_normalized_database_url(), cursor_factory=RealDictCursor)
-        return _DbConn(raw, True)
+        # Neon free tier suspends the database when idle; the first connection after that can be slow
+        # or dropped, so allow time to wake up and retry once before failing the request.
+        for attempt in range(2):
+            try:
+                raw = psycopg2.connect(_normalized_database_url(), cursor_factory=RealDictCursor,
+                                       connect_timeout=20, keepalives=1)
+                return _DbConn(raw, True)
+            except psycopg2.OperationalError:
+                if attempt == 1:
+                    raise
+                time.sleep(2)
     raw = sqlite3.connect("app.db")
     raw.row_factory = sqlite3.Row
     return _DbConn(raw, False)
@@ -284,6 +295,16 @@ def init_db():
 
 init_db()
 
+
+def _warm_master_cache():
+    try:
+        load_master_file()
+    except Exception as e:
+        print(f"Master cache warm-up skipped: {e}")
+
+# load_master_file is defined further down; start the warm-up once the module has finished loading
+threading.Timer(1.0, _warm_master_cache).start()
+
 # --- Helper Functions ---
 
 def get_professor_and_course_from_filename(filename_with_ext):
@@ -438,8 +459,32 @@ def _find_master_columns(columns):
             advisor_col = col
     return {'major': major_col, 'status': status_col, 'advisor': advisor_col}
 
+_master_cache = {"key": None, "value": None}
+_master_lock = threading.Lock()
+
+
 def load_master_file():
-    """Load the latest uploaded master file containing student information"""
+    """Latest master file as (DataFrame, id column). Parsing a big Excel is slow on Render's free CPU,
+    so the result is kept in memory and only re-parsed when a newer master file is uploaded."""
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT id, uploaded_at FROM stored_files WHERE kind = ? ORDER BY uploaded_at DESC, id DESC LIMIT 1",
+            (MASTER_FILES,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    key = (row["id"], str(row["uploaded_at"]))
+    with _master_lock:
+        if _master_cache["key"] != key:
+            _master_cache["value"] = _parse_master_file()
+            _master_cache["key"] = key
+        return _master_cache["value"]
+
+
+def _parse_master_file():
     latest = read_latest_stored_file(MASTER_FILES)
     if latest is None:
         return None
@@ -769,6 +814,9 @@ def create_instructors_bulk():
         return redirect(url_for('create_instructor'))
 
     created, renamed, skipped = [], [], []
+    # Hashing is deliberately slow (~0.5s locally, several seconds on Render's free CPU), so hash each
+    # distinct password once instead of once per row; otherwise a big file exceeds the server timeout.
+    password_hashes = {}
     conn = get_db()
     try:
         for row_number, record in enumerate(df.to_dict(orient='records'), start=2):
@@ -791,8 +839,10 @@ def create_instructors_bulk():
             password = BULK_DEFAULT_PASSWORD
             if password_col is not None and not _is_blank(record.get(password_col)):
                 password = str(record[password_col]).strip()
+            if password not in password_hashes:
+                password_hashes[password] = generate_password_hash(password, method='pbkdf2:sha256')
             conn.execute('INSERT INTO users (username, password_hash, role, full_name) VALUES (?, ?, ?, ?)',
-                         (email, generate_password_hash(password, method='pbkdf2:sha256'), 'instructor', full_name))
+                         (email, password_hashes[password], 'instructor', full_name))
             created.append(email)
         conn.commit()
     except Exception as e:
