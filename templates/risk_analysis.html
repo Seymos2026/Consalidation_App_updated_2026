@@ -106,15 +106,9 @@
         <label for="majorFilter">Filter by Major:</label>
         <select id="majorFilter">
             <option value="">All</option>
-            <option value="EE">EE</option>
-            <option value="CyS">CyS</option>
-            <option value="CNET">CNET</option>
-            <option value="SD">SD</option>
-            <option value="CS">CS</option>
-            <option value="AI">AI</option>
-            <option value="MAI">MAI</option>
-            <option value="PEE">PEE</option>
-            <option value="nan">nan</option>
+            {% for major in majors %}
+            <option value="{{ major }}">{{ major }}</option>
+            {% endfor %}
         </select>
         
         <label for="riskFilter">Risk Level:</label>

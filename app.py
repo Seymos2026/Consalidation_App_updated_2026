@@ -82,6 +82,85 @@ def get_db():
     return _DbConn(raw, False)
 
 
+# --- File storage (kept in the database so files survive restarts on Render) ---
+COURSE_FILES = "course"
+MASTER_FILES = "master"
+
+_UPSERT_FILE_SQL = """INSERT INTO stored_files (kind, filename, data) VALUES (?, ?, ?)
+    ON CONFLICT (kind, filename) DO UPDATE SET data = excluded.data, uploaded_at = CURRENT_TIMESTAMP"""
+
+
+def save_stored_file(kind, filename, data):
+    conn = get_db()
+    try:
+        conn.execute(_UPSERT_FILE_SQL, (kind, filename, data))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def list_stored_files(kind):
+    conn = get_db()
+    try:
+        rows = conn.execute("SELECT filename FROM stored_files WHERE kind = ?", (kind,)).fetchall()
+    finally:
+        conn.close()
+    return sorted(r["filename"] for r in rows if not r["filename"].startswith("."))
+
+
+def read_stored_file(kind, filename):
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT data FROM stored_files WHERE kind = ? AND filename = ?", (kind, filename)
+        ).fetchone()
+    finally:
+        conn.close()
+    return bytes(row["data"]) if row else None
+
+
+def read_latest_stored_file(kind):
+    """Returns (filename, bytes) of the most recently uploaded file of this kind, or None."""
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT filename, data FROM stored_files WHERE kind = ? ORDER BY uploaded_at DESC, id DESC LIMIT 1",
+            (kind,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return (row["filename"], bytes(row["data"])) if row else None
+
+
+def delete_stored_file(kind, filename, conn):
+    conn.execute("DELETE FROM stored_files WHERE kind = ? AND filename = ?", (kind, filename))
+
+
+def read_table_bytes(filename, data):
+    """Reads an Excel/CSV file from bytes into a DataFrame; None for unsupported types."""
+    name = filename.lower()
+    if name.endswith((".xlsx", ".xls")):
+        return pd.read_excel(BytesIO(data))
+    if name.endswith(".csv"):
+        return pd.read_csv(BytesIO(data))
+    return None
+
+
+def _import_folder_files(conn):
+    for kind, folder in [(COURSE_FILES, app.config["UPLOAD_FOLDER"]), (MASTER_FILES, app.config["MASTER_FILE_FOLDER"])]:
+        if not os.path.isdir(folder):
+            continue
+        paths = [
+            os.path.join(folder, f) for f in os.listdir(folder)
+            if not f.startswith(".") and not f.startswith("temp_") and os.path.isfile(os.path.join(folder, f))
+        ]
+        # Oldest first, so the newest master file ends up as the latest one
+        for path in sorted(paths, key=os.path.getmtime):
+            with open(path, "rb") as fh:
+                conn.execute(_UPSERT_FILE_SQL, (kind, os.path.basename(path), fh.read()))
+            print(f"Imported {kind} file into database: {os.path.basename(path)}")
+
+
 def init_db():
     conn = get_db()
     if USE_POSTGRES:
@@ -103,6 +182,15 @@ def init_db():
             course_name TEXT,
             submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"""
         )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS stored_files (
+            id SERIAL PRIMARY KEY,
+            kind TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            data BYTEA NOT NULL,
+            uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (kind, filename))"""
+        )
     else:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS users
@@ -122,6 +210,26 @@ def init_db():
                   course_name TEXT,
                   submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                   FOREIGN KEY (instructor_id) REFERENCES users(id))"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS stored_files
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  kind TEXT NOT NULL,
+                  filename TEXT NOT NULL,
+                  data BLOB NOT NULL,
+                  uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                  UNIQUE (kind, filename))"""
+        )
+    conn.execute("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)")
+
+    # One-time import of files that used to live only in the uploads/ and master_files/ folders.
+    # Runs once per database, so courses deleted later never come back after a restart.
+    imported = conn.execute("SELECT value FROM app_meta WHERE key = ?", ("folder_files_imported",)).fetchone()
+    if imported is None:
+        _import_folder_files(conn)
+        conn.execute(
+            "INSERT INTO app_meta (key, value) VALUES (?, ?)",
+            ("folder_files_imported", datetime.now().isoformat()),
         )
 
     row = conn.execute(
@@ -263,39 +371,48 @@ def create_professor_course_files_map(uploaded_files_list):
     return professor_map
 
 def get_uploaded_files():
-    upload_folder_path = app.config['UPLOAD_FOLDER']
-    if not os.path.isdir(upload_folder_path):
-        print(f"Error: UPLOAD_FOLDER '{upload_folder_path}' is not a directory or does not exist.")
-        return []
     try:
-        all_items = os.listdir(upload_folder_path)
-        files_only = [
-            f for f in all_items
-            if os.path.isfile(os.path.join(upload_folder_path, f)) and not f.startswith('.')
-        ]
-        return sorted(files_only)
+        return list_stored_files(COURSE_FILES)
     except Exception as e:
-        print(f"Error in get_uploaded_files for path {upload_folder_path}: {e}")
+        print(f"Error in get_uploaded_files: {e}")
         return []
 
+def _normalize_id(value):
+    """Makes IDs comparable whether Excel stored them as text, int or float (e.g. 20220001697.0)."""
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return ''
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    text = str(value).strip()
+    if text.endswith('.0') and text[:-2].isdigit():
+        text = text[:-2]
+    return text
+
+def _is_blank(value):
+    return value is None or (isinstance(value, float) and math.isnan(value)) or not str(value).strip()
+
+def _find_master_columns(columns):
+    major_col = status_col = advisor_col = None
+    for col in columns:
+        col_lower = str(col).lower()
+        if 'major' in col_lower and not major_col:
+            major_col = col
+        if 'status' in col_lower and not status_col:
+            status_col = col
+        if 'advisor' in col_lower and not advisor_col:
+            advisor_col = col
+    return {'major': major_col, 'status': status_col, 'advisor': advisor_col}
+
 def load_master_file():
-    """Load the master file containing student information"""
-    master_folder = app.config['MASTER_FILE_FOLDER']
-    master_files = [f for f in os.listdir(master_folder) if f.endswith(('.xlsx', '.xls', '.csv')) and not f.startswith('.')]
-    
-    if not master_files:
+    """Load the latest uploaded master file containing student information"""
+    latest = read_latest_stored_file(MASTER_FILES)
+    if latest is None:
         return None
-    
-    # Use the most recent master file
-    master_file = sorted(master_files, key=lambda x: os.path.getmtime(os.path.join(master_folder, x)), reverse=True)[0]
-    master_path = os.path.join(master_folder, master_file)
-    
+    master_file, data = latest
+
     try:
-        if master_file.lower().endswith(('.xlsx', '.xls')):
-            df = pd.read_excel(master_path)
-        elif master_file.lower().endswith('.csv'):
-            df = pd.read_csv(master_path)
-        else:
+        df = read_table_bytes(master_file, data)
+        if df is None:
             return None
         
         # Normalize column names
@@ -313,12 +430,42 @@ def load_master_file():
             id_col = df.columns[0]
         
         if id_col:
-            df[id_col] = df[id_col].astype(str).str.strip()
+            df[id_col] = df[id_col].map(_normalize_id)
             return df, id_col
         return None
     except Exception as e:
         print(f"Error loading master file: {e}")
         return None
+
+def get_master_info():
+    """Returns ({student_id: {'Major','Status','Advisor'}}, sorted list of majors) from the latest master file."""
+    master_data = load_master_file()
+    if master_data is None:
+        return {}, []
+    master_df, master_id_col = master_data
+    cols = _find_master_columns(master_df.columns)
+
+    lookup = {}
+    for record in master_df.to_dict(orient='records'):
+        student_id = record.get(master_id_col)
+        if not student_id:
+            continue
+        lookup[student_id] = {
+            field: (None if col is None or _is_blank(record.get(col)) else str(record.get(col)).strip())
+            for field, col in [('Major', cols['major']), ('Status', cols['status']), ('Advisor', cols['advisor'])]
+        }
+    majors = sorted({info['Major'] for info in lookup.values() if info['Major']})
+    return lookup, majors
+
+def apply_master_info(record, master_lookup):
+    """Use the latest master file's Major/Status/Advisor, so filters follow the current student list."""
+    info = master_lookup.get(_normalize_id(record.get('ID')))
+    if info:
+        for field, value in info.items():
+            if value is not None:
+                record[field] = value
+    if _is_blank(record.get('Major')):
+        record['Major'] = 'Not specified'
 
 def merge_with_master(instructor_df, instructor_id_col):
     """Merge instructor data with master file data"""
@@ -329,7 +476,7 @@ def merge_with_master(instructor_df, instructor_id_col):
     master_df, master_id_col = master_data
     
     # Normalize ID column in instructor data
-    instructor_df[instructor_id_col] = instructor_df[instructor_id_col].astype(str).str.strip()
+    instructor_df[instructor_id_col] = instructor_df[instructor_id_col].map(_normalize_id)
     
     # Merge on ID
     merged_df = instructor_df.merge(
@@ -339,21 +486,7 @@ def merge_with_master(instructor_df, instructor_id_col):
         how='left'
     )
     
-    # Find Major, Status, Advisor columns in master
-    major_col = None
-    status_col = None
-    advisor_col = None
-    
-    for col in master_df.columns:
-        col_lower = str(col).lower()
-        if 'major' in col_lower and not major_col:
-            major_col = col
-        if 'status' in col_lower and not status_col:
-            status_col = col
-        if 'advisor' in col_lower and not advisor_col:
-            advisor_col = col
-    
-    return merged_df, {'major': major_col, 'status': status_col, 'advisor': advisor_col}
+    return merged_df, _find_master_columns(master_df.columns)
 
 # --- Authentication Decorators ---
 def login_required(func):
@@ -648,10 +781,19 @@ def upload_master():
         
         if file:
             filename = secure_filename(file.filename)
-            file_path = os.path.join(app.config['MASTER_FILE_FOLDER'], filename)
             try:
-                file.save(file_path)
-                flash(f'Master file "{filename}" uploaded successfully.', 'success')
+                data = file.read()
+                df = read_table_bytes(filename, data)
+                if df is None:
+                    flash('Unsupported file type. Please upload an .xlsx, .xls or .csv file.', 'danger')
+                    return redirect(request.url)
+                save_stored_file(MASTER_FILES, filename, data)
+                _, majors = get_master_info()
+                flash(f'Master file "{filename}" uploaded successfully ({len(df)} students).', 'success')
+                if majors:
+                    flash(f'Majors found ({len(majors)}): {", ".join(majors)}', 'success')
+                else:
+                    flash('No "Major" column found in this file, so the major filter will be empty.', 'warning')
             except Exception as e:
                 flash(f'Error saving file: {str(e)}', 'danger')
     
@@ -675,9 +817,8 @@ def upload_file_route():
             if not filename:
                 flash('Invalid filename after securing.', 'danger')
                 return redirect(request.url)
-            file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
             try:
-                file.save(file_path)
+                save_stored_file(COURSE_FILES, filename, file.read())
                 flash(f'File "{filename}" successfully uploaded.', 'success')
                 return redirect(url_for('view_file_route', filename=filename))
             except Exception as e:
@@ -765,20 +906,10 @@ def instructor_upload():
                 flash(f'Invalid filename format: {error_msg}. Please use format: CourseCode_CourseName_InstructorName (e.g., BCS201_LogicForComputerScience_DrHamza.xlsx)', 'danger')
                 return redirect(request.url)
             
-            file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-            
             try:
-                # Save the file temporarily to process it
-                temp_path = os.path.join(app.config['UPLOAD_FOLDER'], 'temp_' + filename)
-                file.save(temp_path)
-                
                 # Read the instructor file
-                if filename.lower().endswith(('.xlsx', '.xls')):
-                    df = pd.read_excel(temp_path)
-                elif filename.lower().endswith('.csv'):
-                    df = pd.read_csv(temp_path)
-                else:
-                    os.remove(temp_path)
+                df = read_table_bytes(filename, file.read())
+                if df is None:
                     flash('Unsupported file type', 'danger')
                     return redirect(request.url)
                 
@@ -794,7 +925,6 @@ def instructor_upload():
                     id_col = df.columns[0]
                 
                 if not id_col:
-                    os.remove(temp_path)
                     flash('Could not identify ID column in file', 'danger')
                     return redirect(request.url)
                 
@@ -802,13 +932,12 @@ def instructor_upload():
                 merged_df, master_cols = merge_with_master(df, id_col)
                 
                 # Save merged file
+                output = BytesIO()
                 if filename.lower().endswith('.csv'):
-                    merged_df.to_csv(file_path, index=False)
+                    merged_df.to_csv(output, index=False)
                 else:
-                    merged_df.to_excel(file_path, index=False)
-                
-                # Remove temp file
-                os.remove(temp_path)
+                    merged_df.to_excel(output, index=False)
+                save_stored_file(COURSE_FILES, filename, output.getvalue())
                 
                 # Record submission
                 professor, course_display, _ = get_professor_and_course_from_filename(filename)
@@ -822,8 +951,6 @@ def instructor_upload():
                 return redirect(url_for('instructor_dashboard'))
                 
             except Exception as e:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
                 flash(f'Error processing file: {str(e)}', 'danger')
                 app.logger.error(f"Error processing {filename}: {e}", exc_info=True)
     
@@ -841,14 +968,9 @@ def view_file_route():
     current_course_display_name_for_title = None
 
     if filename and filename in uploaded_files_list:
-        file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
         try:
-            df = None
-            if filename.lower().endswith(('.xlsx', '.xls')):
-                df = pd.read_excel(file_path)
-            elif filename.lower().endswith('.csv'):
-                df = pd.read_csv(file_path)
-            else:
+            df = read_table_bytes(filename, read_stored_file(COURSE_FILES, filename))
+            if df is None:
                 flash(f"Unsupported file type: {filename}", "warning")
                 return render_template('upload.html', uploaded_files=uploaded_files_list, selected_file=filename, 
                                     professor_course_files_map=professor_course_files_map_data, 
@@ -918,7 +1040,9 @@ def view_file_route():
 @login_required
 def risk_analysis_route():
     students_at_risk = analyze_student_data()
-    return render_template('risk_analysis.html', students_at_risk=students_at_risk)
+    _, master_majors = get_master_info()
+    majors = sorted(set(master_majors) | {str(s['Major']) for s in students_at_risk})
+    return render_template('risk_analysis.html', students_at_risk=students_at_risk, majors=majors)
 
 def analyze_borderline_students():
     """Analyze all borderline students across all courses"""
@@ -927,6 +1051,8 @@ def analyze_borderline_students():
     SPECIFIC_BORDERLINE_GRADES = [54, 59, 64, 69, 74, 79, 88, 89]
     
     # Get instructor information from submissions
+    master_lookup, _ = get_master_info()
+
     conn = get_db()
     submissions_map = {}
     for sub in conn.execute('SELECT s.filename, u.full_name, u.username FROM submissions s JOIN users u ON s.instructor_id = u.id').fetchall():
@@ -934,15 +1060,8 @@ def analyze_borderline_students():
     conn.close()
 
     for file_name in all_files:
-        file_path = os.path.join(app.config['UPLOAD_FOLDER'], file_name)
         try:
-            df = None
-            if file_name.lower().endswith(('.xlsx', '.xls')):
-                df = pd.read_excel(file_path)
-            elif file_name.lower().endswith('.csv'):
-                df = pd.read_csv(file_path)
-            else:
-                continue
+            df = read_table_bytes(file_name, read_stored_file(COURSE_FILES, file_name))
             
             if df is None or df.empty: continue
 
@@ -992,6 +1111,7 @@ def analyze_borderline_students():
                         record['Name'] = record.pop(key)
                     elif 'grade' in str(key).lower() and 'Grade' not in record:
                         record['Grade'] = record.pop(key)
+                apply_master_info(record, master_lookup)
                 
                 borderline_students.append(record)
             
@@ -1028,11 +1148,9 @@ def delete_courses():
         try:
             for filename in selected_files:
                 try:
-                    # Delete file from uploads folder
-                    file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
-                        print(f"Deleted file: {file_path}")
+                    # Delete the stored course file
+                    delete_stored_file(COURSE_FILES, filename, conn)
+                    print(f"Deleted file: {filename}")
                     
                     # Delete from database submissions
                     conn.execute('DELETE FROM submissions WHERE filename = ?', (filename,))
@@ -1138,6 +1256,8 @@ def analyze_student_data():
     students_at_risk = []
     
     # Get instructor information from submissions
+    master_lookup, _ = get_master_info()
+
     conn = get_db()
     submissions_map = {}
     for sub in conn.execute('SELECT s.filename, u.full_name, u.username FROM submissions s JOIN users u ON s.instructor_id = u.id').fetchall():
@@ -1145,15 +1265,8 @@ def analyze_student_data():
     conn.close()
 
     for file_name in all_files:
-        file_path = os.path.join(app.config['UPLOAD_FOLDER'], file_name)
         try:
-            df = None
-            if file_name.lower().endswith(('.xlsx', '.xls')):
-                df = pd.read_excel(file_path)
-            elif file_name.lower().endswith('.csv'):
-                df = pd.read_csv(file_path)
-            else:
-                continue
+            df = read_table_bytes(file_name, read_stored_file(COURSE_FILES, file_name))
             
             if df is None or df.empty: continue
 
@@ -1205,6 +1318,7 @@ def analyze_student_data():
                         record['Name'] = record.pop(key)
                     elif 'grade' in str(key).lower() and 'Grade' not in record:
                         record['Grade'] = record.pop(key)
+                apply_master_info(record, master_lookup)
                 
                 students_at_risk.append(record)
             
@@ -1220,14 +1334,8 @@ def api_search_student(student_id):
     found_records = []
 
     for file_name in all_uploaded_files:
-        file_path = os.path.join(app.config['UPLOAD_FOLDER'], file_name)
         try:
-            df = None
-            if file_name.lower().endswith(('.xlsx', '.xls')):
-                df = pd.read_excel(file_path)
-            elif file_name.lower().endswith('.csv'):
-                df = pd.read_csv(file_path)
-            else: continue
+            df = read_table_bytes(file_name, read_stored_file(COURSE_FILES, file_name))
             if df is None or df.empty: continue
 
             student_id_col_name, student_name_col_name, grade_col_name = None, None, None
