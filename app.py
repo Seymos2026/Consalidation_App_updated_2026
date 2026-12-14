@@ -1118,7 +1118,7 @@ def download_template(course_code):
         flash('This course is not assigned to you.', 'error')
         return redirect(url_for('instructor_dashboard'))
 
-    grades = pd.DataFrame(columns=['ID', 'Name', 'Course', 'Grade'])
+    grades = pd.DataFrame(columns=['ID', 'Name', 'Grade'])  # Course is filled automatically on upload
     info = pd.DataFrame({
         'Field': ['Course Code', 'Course Name', 'Instructor', 'Note'],
         'Value': [course['code'], course['name'], instructor_name_from_email(session['username']),
@@ -1128,8 +1128,8 @@ def download_template(course_code):
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
         grades.to_excel(writer, index=False, sheet_name='Grades')
         info.to_excel(writer, index=False, sheet_name='Course Info')
+        writer.sheets['Grades'].column_dimensions['A'].width = 15
         writer.sheets['Grades'].column_dimensions['B'].width = 35
-        writer.sheets['Grades'].column_dimensions['C'].width = 35
         writer.sheets['Course Info'].column_dimensions['A'].width = 15
         writer.sheets['Course Info'].column_dimensions['B'].width = 80
     output.seek(0)
